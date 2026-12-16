@@ -33,9 +33,9 @@ def test_frontend_origin_can_call_api(client):
 def test_backend_serves_frontend_assets(client):
     page = client.get("/")
     assert page.status_code == 200
-    assert "Northstar CRM" in page.text
-    assert 'src="/src/main.js"' in page.text
-    assert 'href="/src/style.css"' in page.text
+    assert "Nextpluse CRM" in page.text
+    assert 'src="/src/main.js' in page.text
+    assert 'href="/src/style.css' in page.text
 
     script = client.get("/src/main.js")
     stylesheet = client.get("/src/style.css")
@@ -219,6 +219,43 @@ def test_admin_can_list_and_update_members(client, db_session):
     assert payload["status"] == "inactive"
 
 
+def test_admin_can_add_members_with_role_based_access(client):
+    admin = register(client, "team-admin@example.com", "Team Workspace")
+    admin_headers = auth_header(admin["accessToken"])
+    member_payload = {
+        "name": "Sam Support",
+        "email": "sam@team.example",
+        "password": "temporary-password-123",
+        "role": "support",
+    }
+
+    assert client.post("/api/v1/users", json=member_payload).status_code == 401
+    created = client.post("/api/v1/users", headers=admin_headers, json=member_payload)
+    assert created.status_code == 201, created.text
+    member = created.json()
+    assert member["email"] == member_payload["email"]
+    assert member["role"] == "support"
+    assert member["status"] == "active"
+    assert "password" not in member
+
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": member_payload["email"], "password": member_payload["password"]},
+    )
+    assert login.status_code == 200
+    assert login.json()["user"]["role"] == "support"
+    support_headers = auth_header(login.json()["accessToken"])
+    assert client.get("/api/v1/customers", headers=support_headers).status_code == 200
+    assert client.get("/api/v1/leads", headers=support_headers).status_code == 403
+    assert client.get("/api/v1/users", headers=support_headers).status_code == 403
+    assert client.post("/api/v1/users", headers=support_headers, json=member_payload).status_code == 403
+
+    duplicate = client.post("/api/v1/users", headers=admin_headers, json=member_payload)
+    assert duplicate.status_code == 409
+    short_password = {**member_payload, "email": "short@team.example", "password": "short"}
+    assert client.post("/api/v1/users", headers=admin_headers, json=short_password).status_code == 422
+
+
 def test_deal_crud_pagination_and_workspace_isolation(client):
     first = register(client, "deal-owner@example.com", "Deal Workspace")
     second = register(client, "other-owner@example.com", "Other Workspace")
@@ -297,3 +334,164 @@ def test_deal_rejects_customer_from_another_workspace(client):
         json={"name": "Cross-tenant association", "customerId": foreign_customer["id"]},
     )
     assert response.status_code == 404
+
+
+def test_invitation_email_acceptance_and_single_use(client, monkeypatch):
+    from app.api.routes import users
+
+    account = register(client, "invite-admin@example.com", "Invitation Workspace")
+    sent = {}
+
+    def capture_invitation(email, name, role, token):
+        sent.update(email=email, name=name, role=role, token=token)
+
+    monkeypatch.setattr(users, "send_workspace_invitation", capture_invitation)
+    created = client.post(
+        "/api/v1/users/invitations",
+        headers=auth_header(account["accessToken"]),
+        json={"name": "Invited Seller", "email": "invited@example.com", "role": "sales"},
+    )
+    assert created.status_code == 202, created.text
+    assert created.json()["status"] == "sent"
+    assert sent["email"] == "invited@example.com"
+
+    accepted = client.post(
+        "/api/v1/users/invitations/accept",
+        json={"token": sent["token"], "password": "accepted-password-123"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["user"]["role"] == "sales"
+    assert accepted.json()["user"]["organizationName"] == "Invitation Workspace"
+    audit = client.get("/api/v1/audit-events", headers=auth_header(account["accessToken"]))
+    assert audit.status_code == 200
+    assert any(event["action"] == "accepted_invitation" for event in audit.json())
+    assert client.get(
+        "/api/v1/audit-events",
+        headers=auth_header(accepted.json()["accessToken"]),
+    ).status_code == 403
+
+    reused = client.post(
+        "/api/v1/users/invitations/accept",
+        json={"token": sent["token"], "password": "accepted-password-123"},
+    )
+    assert reused.status_code == 400
+    assert client.post(
+        "/api/v1/users/invitations",
+        headers=auth_header(accepted.json()["accessToken"]),
+        json={"name": "Another Member", "email": "another@example.com", "role": "support"},
+    ).status_code == 403
+
+
+def test_invitation_delivery_failure_is_reported(client, monkeypatch):
+    from app.api.routes import users
+    from app.core.mailer import EmailDeliveryError
+
+    account = register(client, "smtp-admin@example.com", "SMTP Workspace")
+
+    def fail_delivery(*args):
+        assert len(args) == 4
+        raise EmailDeliveryError("SMTP is not configured.")
+
+    monkeypatch.setattr(users, "send_workspace_invitation", fail_delivery)
+    response = client.post(
+        "/api/v1/users/invitations",
+        headers=auth_header(account["accessToken"]),
+        json={"name": "No Email", "email": "no-email@example.com", "role": "support"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "SMTP is not configured."
+
+
+def test_csv_import_reports_bad_rows_and_nba_is_explainable(client):
+    account = register(client, "import-admin@example.com", "Import Workspace")
+    headers = auth_header(account["accessToken"])
+    csv_content = (
+        "name,email,company,churnProbability,churnRisk\n"
+        "At Risk,at-risk@example.com,Acme,85,High\n"
+        "Invalid,not-an-email,Bad Co,0,Low\n"
+        "Duplicate,at-risk@example.com,Duplicate Co,10,Low\n"
+    )
+    imported = client.post(
+        "/api/v1/imports/customers",
+        headers=headers,
+        files={"file": ("customers.csv", csv_content, "text/csv")},
+    )
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["created"] == 1
+    assert len(imported.json()["errors"]) == 2
+    assert [error["row"] for error in imported.json()["errors"]] == [3, 4]
+
+    actions = client.get("/api/v1/insights/next-best-actions", headers=headers)
+    assert actions.status_code == 200
+    assert any(
+        action["entityName"] == "At Risk"
+        and action["title"] == "Contact at-risk customer"
+        and "85%" in action["reason"]
+        for action in actions.json()
+    )
+
+    answer = client.post(
+        "/api/v1/assistant/chat",
+        headers=headers,
+        json={"message": "Which customers are at risk?"},
+    )
+    assert answer.status_code == 200
+    assert "1 customers" in answer.json()["reply"]
+
+
+def test_activity_and_lead_conversion_are_workspace_scoped(client):
+    first = register(client, "workflow-admin@example.com", "Workflow Workspace")
+    second = register(client, "workflow-other@example.com", "Other Workflow Workspace")
+    first_headers = auth_header(first["accessToken"])
+    second_headers = auth_header(second["accessToken"])
+    lead = client.post(
+        "/api/v1/leads",
+        headers=first_headers,
+        json={"name": "Convert Me", "email": "convert-me@example.com", "company": "Convert Co"},
+    ).json()
+
+    activity = client.post(
+        "/api/v1/activities",
+        headers=first_headers,
+        json={
+            "entityType": "lead",
+            "entityId": lead["id"],
+            "kind": "task",
+            "title": "Call the prospect",
+        },
+    )
+    assert activity.status_code == 201, activity.text
+    activity_id = activity.json()["id"]
+    assert client.get("/api/v1/activities", headers=second_headers).json() == []
+    assert client.patch(
+        f"/api/v1/activities/{activity_id}",
+        headers=second_headers,
+        json={"completed": True},
+    ).status_code == 404
+
+    conversion = client.post(
+        f"/api/v1/leads/{lead['id']}/convert",
+        headers=first_headers,
+        json={"createDeal": True, "dealName": "Initial opportunity", "dealAmount": "2500.00"},
+    )
+    assert conversion.status_code == 200, conversion.text
+    assert conversion.json()["lead"]["status"] == "Converted"
+    assert conversion.json()["customer"]["email"] == "convert-me@example.com"
+    assert conversion.json()["deal"]["name"] == "Initial opportunity"
+    repeated = client.post(
+        f"/api/v1/leads/{lead['id']}/convert",
+        headers=first_headers,
+        json={"createDeal": True, "dealName": "Duplicate should not be created"},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["customer"]["id"] == conversion.json()["customer"]["id"]
+    assert repeated.json()["deal"]["id"] == conversion.json()["deal"]["id"]
+
+
+def test_duplicate_customer_create_returns_conflict(client):
+    account = register(client, "duplicate-admin@example.com", "Duplicate Workspace")
+    headers = auth_header(account["accessToken"])
+    payload = {"name": "Same Customer", "email": "same@example.com", "company": "Same Co"}
+    assert client.post("/api/v1/customers", headers=headers, json=payload).status_code == 201
+    duplicate = client.post("/api/v1/customers", headers=headers, json=payload)
+    assert duplicate.status_code == 409

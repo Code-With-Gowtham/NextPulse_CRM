@@ -1,6 +1,6 @@
-# Northstar CRM
+# Nextpluse CRM
 
-Northstar CRM is a browser-based CRM frontend built with HTML, CSS, and vanilla JavaScript, backed by a FastAPI API. The active frontend provides an authenticated dashboard and CRUD workflows for leads, customers, and deals.
+Nextpluse CRM is a browser-based CRM built with HTML, CSS, and vanilla JavaScript, backed by a FastAPI API. It includes role-based customer, lead, and deal workflows, team invitations, activities, CSV import/export, audit history, rules-based Next Best Action recommendations, and a deterministic internal CRM assistant.
 
 The frontend requires the API; it does not fall back to hardcoded CRM records. Its dashboard and reports are calculated from authenticated customer, lead, and deal API records. This is a working MVP, not a complete enterprise CRM.
 
@@ -26,14 +26,18 @@ The frontend requires the API; it does not fall back to hardcoded CRM records. I
 ### CRM pages
 
 - **Dashboard:** workspace totals, open pipeline value, conversion rate, and deal stages derived from API records.
-- **Leads:** searchable, sortable, paginated lead list; create/edit/delete, status, scoring, and CSV export.
-- **Customers:** sortable, paginated customer records with create/edit/delete, search, churn indicators, and CSV export.
-- **Deals:** stage-based Kanban board, drag-and-drop or keyboard-accessible stage changes, CRUD, and CSV export.
+- **Leads:** searchable, sortable, paginated lead list; create/edit/delete, status, scoring, CSV import/export, owner assignment, and lead-to-customer conversion (optionally with a deal).
+- **Customers:** sortable, paginated customer records with create/edit/delete, search, churn indicators, owner assignment, and CSV import/export.
+- **Deals:** stage-based Kanban board, drag-and-drop or keyboard-accessible stage changes, owner assignment, CRUD, and CSV export.
+- **Activities:** attach tasks, notes, calls, emails, and meetings to customer, lead, or deal records; assign owners and track completion.
+- **Next Best Action:** explainable rules surface high churn risk, high-intent or stale leads, approaching deal close dates, and overdue activities.
+- **CRM assistant:** internal deterministic answers summarize records and follow-ups visible to the signed-in role; no external AI credentials or data transfer.
 - **Reports:** summaries and CSV exports for records returned by the API.
-- **Team management:** administrators can update workspace-member roles and active status.
+- **Team management:** admins invite members by email, assign roles, and update membership roles/status. Invitees set their own password through a one-time expiring link.
+- **Audit history:** administrators can view tenant-scoped record and team changes.
 - **Authentication and settings:** workspace registration, login, session restore, sign-out, profile details, and persistent light/dark theme preference.
 
-The interface does not show controls for backend modules that are not implemented. Separate Accounts, Activities, Products, Campaigns, notifications, and PDF reporting APIs are not yet available.
+This is an MVP. Separate Accounts, Products, Campaigns, notifications, and PDF reporting are not included.
 
 ## How the application works
 
@@ -44,7 +48,7 @@ The project has two cooperating components:
 
 The application runs from one origin, normally `http://127.0.0.1:8000`; the frontend calls the API at that same origin.
 
-Registration creates a workspace, its first administrator, and a token. Login returns a token and user profile. Customer, lead, and deal records are stored in the API database and scoped to the token's workspace. Dashboard and report summaries use those API responses; theme preferences are stored in the browser.
+Registration creates a workspace, its first administrator, and a token. Login returns a token and user profile. Customer, lead, deal, and activity records are scoped to the token's workspace. Invitations are delivered through configured SMTP; passwords are chosen by invitees. Next Best Action and CRM assistant responses are rule-based and use only tenant-scoped records.
 
 ## Technology
 
@@ -68,11 +72,11 @@ Registration creates a workspace, its first administrator, and a token. Login re
 │   └── index.html            Static HTML entry point
 ├── backend/
 │   ├── app/
-│   │   ├── api/routes/       Authentication, customers, leads, users
-│   │   ├── core/             Settings and security helpers
+│   │   ├── api/routes/       Auth, CRM records, activities, imports, insights
+│   │   ├── core/             Settings, security, audit, and SMTP helpers
 │   │   ├── db.py             SQLAlchemy engine and session dependency
 │   │   ├── main.py           FastAPI API and static frontend serving
-│   │   ├── models.py         Organization, user, membership, customer, lead
+│   │   ├── models.py         Tenants, members, CRM records, activities, audit
 │   │   └── schemas.py        Validated API request/response models
 │   ├── migrations/           Alembic environment and schema revisions
 │   ├── tests/                API integration tests
@@ -176,8 +180,14 @@ Open `http://127.0.0.1:8000` and register a workspace or sign in with an account
 | `JWT_SECRET` | Secret used to sign and validate access tokens; at least 32 characters | Generate a private random value |
 | `JWT_EXPIRE_MINUTES` | Access-token lifetime in minutes | `30` |
 | `CORS_ORIGINS` | Comma-separated origins allowed to call the API from other sites | `http://localhost:8000,http://127.0.0.1:8000` |
+| `APP_BASE_URL` | Public base URL included in invitation links | `http://127.0.0.1:8000` |
+| `INVITATION_EXPIRE_HOURS` | One-time invitation lifetime, from 1 to 168 hours | `72` |
+| `SMTP_HOST`, `SMTP_PORT` | SMTP server address and port; required for team invitations | `smtp.example.com`, `587` |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | Optional SMTP authentication; keep credentials only in the local `.env` | Provider-specific |
+| `SMTP_FROM_EMAIL` | Sender address for invitation emails | `crm@example.com` |
+| `SMTP_STARTTLS` | Upgrade SMTP connections with STARTTLS (required when credentials are used) | `true` |
 
-The frontend uses the same origin as the API and has no separate environment file.
+Team invitations are disabled until `SMTP_HOST` and `SMTP_FROM_EMAIL` are configured. Never put SMTP credentials in source control or chat. The frontend uses the same origin as the API and has no separate environment file.
 
 There are no demo accounts. Register a workspace or use an account already stored in the configured API database. The first account registered to a new workspace receives the administrator role.
 
@@ -205,13 +215,24 @@ Authorization: Bearer <access-token>
 | `GET` | `/leads/{id}` | Admin, manager, sales | Read a lead in the active workspace |
 | `PATCH` | `/leads/{id}` | Admin, manager, sales | Update a lead in the active workspace |
 | `DELETE` | `/leads/{id}` | Admin, manager, sales | Delete a lead in the active workspace |
+| `POST` | `/leads/{id}/convert` | Admin, manager, sales | Convert a lead once to a customer; optionally create a deal |
 | `GET`, `POST` | `/deals` | Admin, manager, sales | Paginated/filterable deal list or create a deal |
 | `GET`, `PATCH`, `DELETE` | `/deals/{id}` | Admin, manager, sales | Read, update, or delete a deal |
 | `GET` | `/users` | Admin | List workspace members |
+| `POST` | `/users` | Admin | Create a workspace member with a role and initial password |
 | `GET` | `/users/{id}` | Admin | Read a workspace member |
 | `PATCH` | `/users/{id}` | Admin | Change a workspace member's role or active state |
+| `GET` | `/users/directory` | Authenticated | List active workspace members for assignment |
+| `POST` | `/users/invitations` | Admin | Send a role-based, expiring email invitation |
+| `POST` | `/users/invitations/accept` | Public | Accept a one-time invitation and choose a password |
+| `GET`, `POST` | `/activities` | Authenticated, tenant/role scoped | List or create notes, calls, meetings, tasks, and emails |
+| `PATCH`, `DELETE` | `/activities/{id}` | Authenticated, tenant/role scoped | Update or remove an activity |
+| `POST` | `/imports/customers`, `/imports/leads` | Authenticated; leads require sales access | Import UTF-8 CSV files up to 5 MB and 1,000 rows |
+| `GET` | `/insights/next-best-actions` | Authenticated, role scoped | Return explainable rule-based recommendations |
+| `POST` | `/assistant/chat` | Authenticated | Return deterministic workspace summaries |
+| `GET` | `/audit-events` | Admin | List recent audit events for the workspace |
 
-Registration requires name, email, password (at least 12 characters), and organization name. API request schemas validate field types, lengths, and domain values; duplicate workspace-local customer/lead emails return a conflict response.
+Workspace registration requires name, email, password (at least 12 characters), and organization name. Invitations require configured SMTP; accepted invitation tokens expire and can only be used once. CSV import reports individual row errors while importing valid rows. API request schemas validate field types, lengths, and domain values; duplicate workspace-local customer/lead emails return a conflict response.
 
 ## Data model and access control
 
@@ -223,8 +244,11 @@ The SQLAlchemy models are:
 - **Customer:** customer profile and CRM summary fields associated with an organization.
 - **Lead:** sales lead details associated with an organization.
 - **Deal:** sales opportunity with stage, amount, probability, expected close date, and optional workspace customer association.
+- **Activity:** task or interaction attached to an organization-scoped CRM record.
+- **Invitation:** expiring, single-use token hash, invited role, and acceptance state.
+- **Audit event:** organization-scoped event and structured details for important changes.
 
-Roles supported by the API are `admin`, `manager`, `sales`, and `support`. Every authenticated request resolves its user and active membership from a signed JWT and the database. Customer, lead, and deal queries use the authenticated organization ID rather than accepting a tenant ID from the request. A user from a different workspace cannot access another workspace's records by guessing their IDs. Lead and deal endpoints are restricted to admin, manager, and sales roles; user-management endpoints are restricted to admins.
+Roles supported by the API are `admin`, `manager`, `sales`, and `support`. Every authenticated request resolves its user and active membership from a signed JWT and the database. Customer, lead, and deal queries use the authenticated organization ID rather than accepting a tenant ID from the request. A user from a different workspace cannot access another workspace's records by guessing their IDs. Customer endpoints are available to all active workspace roles; lead and deal endpoints are restricted to admin, manager, and sales roles; user-management endpoints are restricted to admins.
 
 Customer and lead email addresses are unique within each workspace. User email addresses are globally unique. Passwords are stored as hashes, never in plaintext.
 
@@ -237,7 +261,7 @@ cd backend
 python -m pytest -q
 ```
 
-The test setup overrides database access with an in-memory SQLite database and covers API health, frontend asset serving, registration/login, authentication failures, tenant isolation, customer/lead/deal CRUD, deal search and pagination, role authorization, member management, and CORS.
+The test setup overrides database access with an in-memory SQLite database and covers API health, frontend asset serving, registration/login, authentication failures, tenant isolation, customer/lead/deal CRUD, deal search and pagination, role authorization, team invitations, CSV validation, activity access, conversion, and recommendation/chat behavior.
 
 ## Troubleshooting
 
@@ -251,11 +275,6 @@ The test setup overrides database access with an in-memory SQLite database and c
 
 ## Known limitations and production checklist
 
-The project is currently an MVP. In particular:
-
-- The frontend integrates the available customer, lead, deal, auth, and user-management APIs. Separate accounts and contacts, activities, products, campaigns, and notifications still need backend endpoints and frontend screens.
-- Dashboard and report summaries are derived from currently loaded records; there is no dedicated analytics API or PDF export endpoint.
-- User management supports listing, reading, and changing role/active membership, but invitations and self-service onboarding into an existing workspace are not implemented.
-- There is no billing, email verification, refresh-token rotation, rate limiting, audit logging, or production deployment/monitoring configuration.
+The project is currently an MVP. Dashboard and reports use loaded records; there is no PDF export or general-purpose analytics service. The CRM assistant is rule-based, not a generative AI chatbot. There is no billing, password reset, email verification, refresh-token rotation, rate limiting, or production deployment/monitoring configuration.
 
 Before production use, add and review the missing product/security controls, use managed secrets and HTTPS, set production CORS origins explicitly, configure database backups and migrations, and complete a security and operational review.

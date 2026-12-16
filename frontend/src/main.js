@@ -1,4 +1,4 @@
-import { api, apiEnabled, clearToken, hasToken, saveToken } from './api.js'
+import { api, apiEnabled, clearToken, hasToken, saveToken } from './api.js?v=5'
 
 const root = document.querySelector('#app')
 const stageNames = [
@@ -12,6 +12,12 @@ const stageNames = [
 ]
 const leadStatuses = ['New', 'Contacted', 'Qualified', 'Proposal', 'Negotiation', 'Converted', 'Lost']
 const roles = ['admin', 'manager', 'sales', 'support']
+const roleDescriptions = {
+  admin: 'Full workspace access, including team members, roles, and account status.',
+  manager: 'Manage customer, lead, and deal records. Team administration is restricted.',
+  sales: 'Manage customer, lead, and deal records. Team administration is restricted.',
+  support: 'Manage customer records. Leads, deals, and team administration are restricted.',
+}
 const state = {
   user: null,
   view: 'dashboard',
@@ -20,6 +26,9 @@ const state = {
   toast: '',
   authMode: 'login',
   modal: null,
+  inviteToken: new URLSearchParams(window.location.search).get('invite') || '',
+  chatMessages: [],
+  chatBusy: false,
   search: '',
   tablePage: 1,
   pageSize: 10,
@@ -28,7 +37,17 @@ const state = {
     customers: { field: 'createdAt', direction: 'desc' },
   },
   filters: { tableSearch: '', status: '', risk: '' },
-  data: { customers: [], leads: [], deals: [], users: [] },
+  data: {
+    customers: [],
+    leads: [],
+    deals: [],
+    users: [],
+    activities: [],
+    assignees: [],
+    nextBestActions: [],
+    auditEvents: [],
+  },
+  importResult: null,
   theme: localStorage.getItem('pulsecrm-theme') || 'light',
   mobileNav: false,
   draggingDealId: null,
@@ -44,8 +63,9 @@ const esc = (value) =>
   })[character])
 
 const firstName = (name = '') => name.trim().split(/\s+/)[0] || 'there'
+const hasSalesAccess = () => ['admin', 'manager', 'sales'].includes(state.user?.role)
 const money = (amount) =>
-  new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
+  new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 })
     .format(Number(amount) || 0)
 const shortDate = (value) => {
   if (!value) return '—'
@@ -62,15 +82,29 @@ const field = (label, name, value = '', options = {}) => `
     <span>${esc(label)}${options.required ? ' <b aria-hidden="true">*</b>' : ''}</span>
     ${options.select
       ? `<select name="${esc(name)}" ${options.required ? 'required' : ''}>
-          ${options.select.map((option) => `<option value="${esc(option)}" ${String(value) === option ? 'selected' : ''}>${esc(option || '—')}</option>`).join('')}
+          ${options.select.map((option) => {
+            const optionValue = typeof option === 'string' ? option : String(option.value)
+            const optionLabel = typeof option === 'string' ? option : option.label
+            return `<option value="${esc(optionValue)}" ${String(value ?? '') === optionValue ? 'selected' : ''}>${esc(optionLabel || '—')}</option>`
+          }).join('')}
         </select>`
       : options.textarea
         ? `<textarea name="${esc(name)}" rows="${options.rows || 3}" maxlength="${options.maxlength || 5000}">${esc(value)}</textarea>`
         : `<input name="${esc(name)}" type="${options.type || 'text'}" value="${esc(value)}"
             ${options.required ? 'required' : ''} ${options.min !== undefined ? `min="${options.min}"` : ''}
-            ${options.max !== undefined ? `max="${options.max}"` : ''} ${options.maxlength ? `maxlength="${options.maxlength}"` : ''}
+            ${options.max !== undefined ? `max="${options.max}"` : ''} ${options.step !== undefined ? `step="${options.step}"` : ''}
+          ${options.minlength ? `minlength="${options.minlength}"` : ''} ${options.maxlength ? `maxlength="${options.maxlength}"` : ''}
             ${options.autocomplete ? `autocomplete="${esc(options.autocomplete)}"` : ''}>`}
   </label>`
+const ownerOptions = (record = {}) => [
+  {
+    value: !record.ownerId && (record.assignedTo || record.owner) ? 'keep' : '',
+    label: !record.ownerId && (record.assignedTo || record.owner)
+      ? `Keep existing assignment (${record.assignedTo || record.owner})`
+      : 'Unassigned',
+  },
+  ...state.data.assignees.map((member) => ({ value: member.id, label: `${member.name} (${member.role})` })),
+]
 
 function showToast(message, type = 'success') {
   state.toast = { message, type }
@@ -98,12 +132,13 @@ function setTheme(theme) {
 }
 
 function renderAuth() {
+  if (state.inviteToken) return renderInvitationAcceptance()
   const isRegister = state.authMode === 'register'
   root.innerHTML = `
     <main class="auth-shell">
       <section class="auth-brand">
-        <a class="brand brand-light" href="#" aria-label="Northstar CRM home">
-          <span class="brand-mark">N</span><span>northstar<span class="brand-crm"> CRM</span></span>
+        <a class="brand brand-light" href="#" aria-label="Nextpluse CRM home">
+          <span class="brand-mark">N</span><span>Nextpluse<span class="brand-crm"> CRM</span></span>
         </a>
         <div class="auth-pitch">
           <span class="eyebrow eyebrow-light">RELATIONSHIPS, IN FOCUS</span>
@@ -117,7 +152,7 @@ function renderAuth() {
       </section>
       <section class="auth-panel">
         <div class="auth-form-wrap">
-          <div class="mobile-brand"><span class="brand-mark">N</span> northstar CRM</div>
+          <div class="mobile-brand"><span class="brand-mark">N</span> Nextpluse CRM</div>
           <span class="eyebrow">${isRegister ? 'GET STARTED' : 'WELCOME BACK'}</span>
           <h2>${isRegister ? 'Create your workspace' : 'Sign in to your workspace'}</h2>
           <p class="muted">${isRegister ? 'Set up your team and start organizing relationships.' : 'Enter your account details to continue.'}</p>
@@ -133,12 +168,29 @@ function renderAuth() {
               ${isRegister ? 'Create workspace' : 'Sign in'} <span aria-hidden="true">→</span>
             </button>
           </form>
-          <p class="auth-switch">${isRegister ? 'Already have a workspace?' : 'New to Northstar?'}
+          <p class="auth-switch">${isRegister ? 'Already have a workspace?' : 'New to Nextpluse?'}
             <button type="button" class="text-button" data-action="auth-switch">${isRegister ? 'Sign in' : 'Create an account'}</button>
           </p>
           <p class="auth-footnote">Secure, organization-scoped access. Your CRM data stays in your configured database.</p>
         </div>
       </section>
+    </main>`
+}
+
+function renderInvitationAcceptance() {
+  root.innerHTML = `
+    <main class="auth-shell">
+      <section class="auth-brand"><a class="brand brand-light" href="#"><span class="brand-mark">N</span><span>Nextpluse<span class="brand-crm"> CRM</span></span></a>
+        <div class="auth-pitch"><span class="eyebrow eyebrow-light">JOIN YOUR TEAM</span><h1>Your workspace is ready.</h1>
+          <p>Set a password to accept your Nextpluse CRM invitation.</p></div></section>
+      <section class="auth-panel"><div class="auth-form-wrap"><div class="mobile-brand"><span class="brand-mark">N</span> Nextpluse CRM</div>
+        <span class="eyebrow">TEAM INVITATION</span><h2>Finish setting up your account</h2>
+        <p class="muted">Choose a password with at least 12 characters. Invitation links can only be used once.</p>
+        <div id="invite-error" class="alert error" role="alert" hidden></div>
+        <form id="invite-form" class="form-stack">
+          ${field('Password', 'password', '', { type: 'password', required: true, minlength: 12, maxlength: 128, autocomplete: 'new-password' })}
+          <button class="button button-primary button-full" type="submit">Accept invitation <span aria-hidden="true">→</span></button>
+        </form></div></section>
     </main>`
 }
 
@@ -151,6 +203,7 @@ function navItem(view, label, icon) {
 
 function renderShell() {
   const admin = state.user?.role === 'admin'
+  const salesAccess = hasSalesAccess()
   const content = state.loading
     ? '<div class="loading-block"><span class="spinner"></span><span>Loading workspace data…</span></div>'
     : state.error
@@ -160,8 +213,8 @@ function renderShell() {
   root.innerHTML = `
     <div class="app-shell ${state.mobileNav ? 'nav-open' : ''}">
       <aside class="sidebar">
-        <a class="brand" href="#" data-action="navigate" data-view="dashboard" aria-label="Northstar CRM dashboard">
-          <span class="brand-mark">N</span><span>northstar<span class="brand-crm"> CRM</span></span>
+        <a class="brand" href="#" data-action="navigate" data-view="dashboard" aria-label="Nextpluse CRM dashboard">
+          <span class="brand-mark">N</span><span>Nextpluse<span class="brand-crm"> CRM</span></span>
         </a>
         <div class="workspace-switch"><span class="workspace-avatar">${esc(initials(state.user?.organizationName))}</span>
           <span class="workspace-copy"><strong>${esc(state.user?.organizationName || 'Workspace')}</strong><small>CRM workspace</small></span><span class="workspace-caret">⌄</span>
@@ -169,12 +222,15 @@ function renderShell() {
         <nav class="side-nav" aria-label="Main navigation">
           <span class="nav-label">WORKSPACE</span>
           ${navItem('dashboard', 'Overview', '⌂')}
-          ${navItem('leads', 'Leads', '◉')}
+          ${salesAccess ? navItem('leads', 'Leads', '◉') : ''}
           ${navItem('customers', 'Customers', '◎')}
-          ${navItem('deals', 'Deals', '◇')}
+          ${salesAccess ? navItem('deals', 'Deals', '◇') : ''}
+          ${navItem('activities', 'Activities', '✓')}
           <span class="nav-label nav-label-spaced">INSIGHTS</span>
-          ${navItem('reports', 'Reports & export', '▤')}
-          ${admin ? `<span class="nav-label nav-label-spaced">ADMINISTRATION</span>${navItem('users', 'Team members', '♙')}` : ''}
+          ${navItem('insights', 'Next Best Action', '✦')}
+          ${salesAccess ? navItem('reports', 'Reports & export', '▤') : ''}
+          ${navItem('assistant', 'CRM assistant', '✧')}
+          ${admin ? `<span class="nav-label nav-label-spaced">ADMINISTRATION</span>${navItem('users', 'Team members', '♙')}${navItem('audit', 'Audit history', '▤')}` : ''}
         </nav>
         <div class="sidebar-bottom">
           ${navItem('settings', 'Settings', '⚙')}
@@ -220,12 +276,16 @@ function viewTitle(view) {
     deals: 'Deals',
     reports: 'Reports & export',
     users: 'Team members',
+    activities: 'Activities',
+    insights: 'Next Best Action',
+    assistant: 'CRM assistant',
+    audit: 'Audit history',
     settings: 'Settings',
   })[view] || 'Overview'
 }
 
 function pageHeader(title, description, action = '') {
-  return `<div class="page-heading"><div><span class="eyebrow">NORTHSTAR / ${esc(title).toUpperCase()}</span>
+  return `<div class="page-heading"><div><span class="eyebrow">NEXTPULSE / ${esc(title).toUpperCase()}</span>
     <h1>${esc(title)}</h1><p>${esc(description)}</p></div>${action ? `<div class="page-actions">${action}</div>` : ''}</div>`
 }
 
@@ -235,6 +295,7 @@ function statCard(label, value, note, icon, tone = '') {
 }
 
 function renderDashboard() {
+  if (!hasSalesAccess()) return renderSupportDashboard()
   const { customers, leads, deals } = state.data
   const openDeals = deals.filter((deal) => !['Closed Won', 'Closed Lost'].includes(deal.stage))
   const pipelineValue = openDeals.reduce((sum, deal) => sum + Number(deal.amount || 0), 0)
@@ -280,6 +341,32 @@ function renderDashboard() {
       ${recent.length ? `<div class="table-wrap"><table><thead><tr><th>Lead</th><th>Company</th><th>Status</th><th>Score</th><th>Expected value</th><th>Created</th></tr></thead><tbody>
       ${recent.map((lead) => `<tr><td><span class="person-cell"><i class="person-avatar">${esc(initials(lead.name))}</i><span><b>${esc(lead.name)}</b><small>${esc(lead.email)}</small></span></span></td><td>${esc(lead.company)}</td><td>${badge(lead.status, statusTone(lead.status))}</td><td><span class="score">${esc(lead.score)}<small>/100</small></span></td><td class="numeric">${money(lead.expectedRevenue)}</td><td>${shortDate(lead.createdAt)}</td></tr>`).join('')}
       </tbody></table></div>` : emptyState('No leads yet', 'Add your first lead to start building your pipeline.', '＋ Add lead', 'create', 'lead')}
+    </section>`
+}
+
+function renderSupportDashboard() {
+  const customers = state.data.customers
+  const atRisk = customers.filter((customer) => customer.churnRisk === 'High' || customer.segment === 'At Risk').length
+  const highValue = customers.filter((customer) => customer.value === 'High').length
+  const positive = customers.filter((customer) => customer.sentiment === 'Positive').length
+  const recent = [...customers].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 6)
+
+  return `
+    ${pageHeader(`Good ${greetingTime()}, ${firstName(state.user?.name)}.`, `Customer health and follow-up for ${state.user?.organizationName || 'your workspace'}.`,
+      '<button class="button button-primary" data-action="create" data-type="customer"><span>＋</span> Add customer</button>')}
+    <section class="stats-grid">
+      ${statCard('Total customers', customers.length.toLocaleString(), 'In this workspace', '◎', 'mint')}
+      ${statCard('At-risk customers', atRisk.toLocaleString(), 'Need closer attention', '!', 'amber')}
+      ${statCard('High-value accounts', highValue.toLocaleString(), 'Marked high value', '◇', 'violet')}
+      ${statCard('Positive relationships', positive.toLocaleString(), 'Positive sentiment', '↗', 'blue')}
+    </section>
+    <section class="panel records-panel">
+      <div class="panel-heading"><div><h2>Customer overview</h2><p>Customer records available to your support role</p></div>
+        <button class="text-button" data-action="navigate" data-view="customers">View customers <span aria-hidden="true">→</span></button></div>
+      ${recent.length ? `<div class="table-wrap"><table><thead><tr><th>Customer</th><th>Company</th><th>Segment</th><th>Health</th><th>Lifetime value</th></tr></thead><tbody>
+      ${recent.map((customer) => `<tr><td><span class="person-cell"><i class="person-avatar">${esc(initials(customer.name))}</i><span><b>${esc(customer.name)}</b><small>${esc(customer.email)}</small></span></span></td>
+        <td>${esc(customer.company)}</td><td>${badge(customer.segment, statusTone(customer.segment))}</td><td>${badge(customer.churnRisk, statusTone(customer.churnRisk))}</td><td class="numeric">${money(customer.totalRevenue)}</td></tr>`).join('')}
+      </tbody></table></div>` : emptyState('No customers yet', 'Add a customer to start tracking account health.', '＋ Add customer', 'create', 'customer')}
     </section>`
 }
 
@@ -329,7 +416,8 @@ function renderLeads() {
   const leads = sortedRecords(state.data.leads, 'leads')
   const filter = `<label class="select-filter"><span>Status</span><select data-status-filter><option value="">All statuses</option>${leadStatuses.map((status) => `<option ${state.filters.status === status ? 'selected' : ''}>${esc(status)}</option>`).join('')}</select></label>`
   return `${pageHeader('Leads', `${leads.length} leads in your workspace.`,
-    '<button class="button button-secondary" data-action="export" data-type="leads">Export CSV</button><button class="button button-primary" data-action="create" data-type="lead">＋ Add lead</button>')}
+    '<label class="button button-secondary import-button">Import CSV<input type="file" accept=".csv,text/csv" data-import-csv data-type="leads" aria-label="Import leads from CSV"></label><button class="button button-secondary" data-action="export" data-type="leads">Export CSV</button><button class="button button-primary" data-action="create" data-type="lead">＋ Add lead</button>')}
+    ${renderImportResult('leads')}
     <section class="panel records-panel">${toolbar('Search name, company, email…', filter)}
       ${leads.length ? `<div class="table-wrap"><table><thead><tr>${sortHeader('Lead', 'name', 'leads')}${sortHeader('Company', 'company', 'leads')}${sortHeader('Status', 'status', 'leads')}${sortHeader('Score', 'score', 'leads')}${sortHeader('Source', 'source', 'leads')}${sortHeader('Expected value', 'expectedRevenue', 'leads')}${sortHeader('Owner', 'assignedTo', 'leads')}<th class="actions-heading">Actions</th></tr></thead><tbody>
       ${leads.map((lead) => leadRow(lead)).join('')}</tbody></table></div><div class="table-pagination" id="table-pagination"></div>` : emptyState('No leads yet', 'Create a lead to start building your pipeline.')}
@@ -344,7 +432,8 @@ function leadRow(lead) {
     <td>${badge(lead.status, statusTone(lead.status))}</td>
     <td><span class="score ${temp.toLowerCase()}"><b>${esc(lead.score)}</b><small>/100 · ${temp}</small></span></td>
     <td>${esc(lead.source || '—')}</td><td class="numeric">${money(lead.expectedRevenue)}</td><td>${esc(lead.assignedTo || 'Unassigned')}</td>
-    <td class="row-actions"><button class="icon-button" data-action="edit" data-type="lead" data-id="${esc(lead.id)}" aria-label="Edit ${esc(lead.name)}">✎</button>
+    <td class="row-actions">${lead.status !== 'Converted' && lead.status !== 'Lost' ? `<button class="icon-button" data-action="convert-lead" data-id="${esc(lead.id)}" aria-label="Convert ${esc(lead.name)} to customer" title="Convert to customer">↗</button>` : ''}
+      <button class="icon-button" data-action="edit" data-type="lead" data-id="${esc(lead.id)}" aria-label="Edit ${esc(lead.name)}">✎</button>
       <button class="icon-button danger-hover" data-action="delete" data-type="lead" data-id="${esc(lead.id)}" aria-label="Delete ${esc(lead.name)}">⌫</button></td></tr>`
 }
 
@@ -352,7 +441,8 @@ function renderCustomers() {
   const customers = sortedRecords(state.data.customers, 'customers')
   const filter = `<label class="select-filter"><span>Risk</span><select data-risk-filter><option value="">All risks</option>${['Low', 'Medium', 'High'].map((risk) => `<option ${state.filters.risk === risk ? 'selected' : ''}>${risk}</option>`).join('')}</select></label>`
   return `${pageHeader('Customers', `${customers.length} of ${state.data.customers.length} customer records.`,
-    '<button class="button button-secondary" data-action="export" data-type="customers">Export CSV</button><button class="button button-primary" data-action="create" data-type="customer">＋ Add customer</button>')}
+    '<label class="button button-secondary import-button">Import CSV<input type="file" accept=".csv,text/csv" data-import-csv data-type="customers" aria-label="Import customers from CSV"></label><button class="button button-secondary" data-action="export" data-type="customers">Export CSV</button><button class="button button-primary" data-action="create" data-type="customer">＋ Add customer</button>')}
+    ${renderImportResult('customers')}
     <section class="panel records-panel">${toolbar('Search name, company, email…', filter)}
       ${customers.length ? `<div class="table-wrap"><table><thead><tr>${sortHeader('Customer', 'name', 'customers')}${sortHeader('Company', 'company', 'customers')}${sortHeader('Value', 'value', 'customers')}${sortHeader('Sentiment', 'sentiment', 'customers')}${sortHeader('Churn risk', 'churnRisk', 'customers')}${sortHeader('Total revenue', 'totalRevenue', 'customers')}${sortHeader('Owner', 'assignedTo', 'customers')}<th class="actions-heading">Actions</th></tr></thead><tbody>
       ${customers.map((customer) => `<tr data-record-row data-risk="${esc(customer.churnRisk)}" data-search-text="${esc([customer.name, customer.email, customer.company, customer.industry, customer.location, customer.assignedTo].join(' ').toLowerCase())}">
@@ -389,14 +479,96 @@ function renderDeals() {
 function renderUsers() {
   if (state.user?.role !== 'admin') return emptyState('Administrator access required', 'Only workspace administrators can manage team members.')
   const users = state.data.users
-  return `${pageHeader('Team members', `${users.length} members in ${state.user?.organizationName || 'your workspace'}.`)}
-    <section class="panel records-panel"><div class="panel-heading"><div><h2>Your team</h2><p>Roles determine access to sales records and team settings.</p></div></div>
+  return `${pageHeader('Team members', `${users.length} team member${users.length === 1 ? '' : 's'} in ${state.user?.organizationName || 'your workspace'}.`,
+    '<button class="button button-primary" data-action="create" data-type="user"><span>＋</span> Invite member</button>')}
+    <section class="team-intro panel"><div class="team-intro-icon" aria-hidden="true">♙</div><div><h2>Invite your team securely</h2><p>Members receive a one-time email link to set their password. Configure SMTP in backend/.env to enable delivery.</p></div></section>
+    <section class="panel records-panel"><div class="panel-heading"><div><h2>Your team</h2><p>Access is enforced by the API for every workspace request.</p></div></div>
       ${users.length ? `<div class="table-wrap"><table><thead><tr><th>Member</th><th>Department</th><th>Role</th><th>Status</th><th>Joined</th></tr></thead><tbody>
       ${users.map((user) => `<tr><td><span class="person-cell"><i class="person-avatar">${esc(initials(user.name))}</i><span><b>${esc(user.name)}</b><small>${esc(user.email)}</small></span></span></td>
-        <td>${esc(user.department)}</td><td><select class="inline-select" data-user-role data-id="${esc(user.id)}" aria-label="Role for ${esc(user.name)}" ${user.id === state.user.id ? 'disabled' : ''}>
-          ${roles.map((role) => `<option value="${role}" ${role === user.role ? 'selected' : ''}>${role}</option>`).join('')}</select></td>
+        <td>${esc(user.department)}</td><td><select class="inline-select" data-user-role data-id="${esc(user.id)}" aria-label="Role for ${esc(user.name)}" title="${esc(roleDescriptions[user.role])}" ${user.id === state.user.id ? 'disabled' : ''}>
+          ${roles.map((role) => `<option value="${role}" ${role === user.role ? 'selected' : ''}>${esc(role[0].toUpperCase() + role.slice(1))}</option>`).join('')}</select></td>
         <td><label class="status-toggle"><input type="checkbox" data-user-active data-id="${esc(user.id)}" ${user.status === 'active' ? 'checked' : ''} ${user.id === state.user.id ? 'disabled' : ''}><span>${esc(user.status)}</span></label></td>
         <td>${shortDate(user.joinedAt)}</td></tr>`).join('')}</tbody></table></div>` : emptyState('No team members', 'There are no members in this workspace.')}
+    </section>`
+}
+
+function renderActivities() {
+  const entityOptions = [
+    ...state.data.customers.map((item) => ({ value: `customer:${item.id}`, label: `Customer · ${item.name}` })),
+    ...state.data.leads.map((item) => ({ value: `lead:${item.id}`, label: `Lead · ${item.name}` })),
+    ...state.data.deals.map((item) => ({ value: `deal:${item.id}`, label: `Deal · ${item.name}` })),
+  ]
+  const assigneeOptions = [
+    { value: '', label: 'Unassigned' },
+    ...state.data.assignees.map((member) => ({ value: member.id, label: `${member.name} (${member.role})` })),
+  ]
+  const activities = state.data.activities
+  return `${pageHeader('Activities & tasks', 'Keep notes, conversations, meetings, and follow-ups connected to CRM records.')}
+    <section class="panel activity-create"><div class="panel-heading"><div><h2>Log an activity</h2><p>Activities are visible to workspace members with access to the related record.</p></div></div>
+      ${entityOptions.length ? `<form data-form="activity" class="activity-form">
+        ${field('Related record', 'entity', '', { select: entityOptions, required: true })}
+        ${field('Activity type', 'kind', 'task', { select: ['task', 'note', 'call', 'email', 'meeting'], required: true })}
+        ${field('Title', 'title', '', { required: true, maxlength: 160 })}
+        ${field('Due date', 'dueAt', '', { type: 'datetime-local' })}
+        ${field('Owner', 'ownerId', '', { select: assigneeOptions })}
+        ${field('Notes / details', 'body', '', { textarea: true, wide: true })}
+        <div class="activity-form-footer"><span class="form-error" role="alert"></span><button class="button button-primary" type="submit">Save activity</button></div>
+      </form>` : emptyState('Add a CRM record first', 'Activities need to be attached to a customer, lead, or deal.')}
+    </section>
+    <section class="panel records-panel"><div class="panel-heading"><div><h2>Recent activity</h2><p>${activities.length} recent item${activities.length === 1 ? '' : 's'} in your workspace.</p></div></div>
+      ${activities.length ? `<div class="activity-list">${activities.map((activity) => `<article class="activity-item ${activity.completed ? 'completed' : ''}">
+        <span class="activity-kind">${activity.kind === 'task' ? '✓' : activity.kind === 'call' ? '☎' : activity.kind === 'meeting' ? '◷' : '✎'}</span>
+        <div class="activity-copy"><div><b>${esc(activity.title)}</b>${badge(activity.kind, 'blue')}</div><p>${esc(activity.body || 'No details added.')}</p>
+          <small>${esc(activity.entityType)} · ${esc(activity.ownerName || activity.createdByName || 'Unassigned')} · ${activity.dueAt ? `Due ${shortDate(activity.dueAt)}` : shortDate(activity.createdAt)}</small></div>
+        ${activity.kind === 'task' && !activity.completed ? `<button class="button button-secondary button-small" data-action="complete-activity" data-id="${esc(activity.id)}">Mark done</button>` : ''}
+        <button class="icon-button danger-hover" data-action="delete-activity" data-id="${esc(activity.id)}" aria-label="Delete activity">⌫</button>
+      </article>`).join('')}</div>` : emptyState('No activities yet', 'Add a note or task to create a shared record of customer work.')}
+    </section>`
+}
+
+function renderInsights() {
+  const actions = state.data.nextBestActions
+  const priorityLabels = { high: 'High priority', medium: 'Recommended', low: 'Low priority' }
+  return `${pageHeader('Next Best Action', 'Explainable, rule-based suggestions from your workspace data.')}
+    <section class="nba-summary panel"><span class="nba-icon">✦</span><div><h2>Turn signals into next steps</h2><p>Suggestions use customer health, lead scores, activity dates, and deal close dates. No external AI service is used.</p></div>
+      <button class="button button-secondary" data-action="reload">Refresh suggestions</button></section>
+    <section class="nba-grid">${actions.length ? actions.map((action) => `<article class="panel nba-card">
+      <div class="nba-card-top">${badge(priorityLabels[action.priority], action.priority === 'high' ? 'red' : 'amber')}<span>${esc(action.entityType)}</span></div>
+      <h3>${esc(action.title)}</h3><p class="nba-entity">${esc(action.entityName)}</p><p>${esc(action.reason)}</p>
+      <button class="text-button" data-action="open-suggestion" data-type="${esc(action.entityType)}" data-id="${esc(action.entityId)}">Review record <span aria-hidden="true">→</span></button>
+    </article>`).join('') : '<div class="panel empty-state"><span class="empty-icon">✦</span><h3>No action needed right now</h3><p>When customer risk, lead intent, or close dates meet a rule, suggestions will appear here.</p></div>'}</section>`
+}
+
+function renderAssistant() {
+  return `${pageHeader('CRM assistant', 'Ask for workspace summaries and practical next steps. Answers are deterministic and respect your role.')}
+    <section class="assistant-shell panel"><div class="assistant-welcome"><span class="assistant-mark">✧</span><div><h2>Your CRM guide</h2><p>Ask about at-risk customers, follow-ups, tasks, leads, or the deal pipeline.</p></div></div>
+      <div class="assistant-prompts"><button class="button button-secondary" data-action="chat-prompt" data-message="Which customers are at risk?">At-risk customers</button>
+        <button class="button button-secondary" data-action="chat-prompt" data-message="What follow-ups are due?">Due follow-ups</button>
+        ${hasSalesAccess() ? '<button class="button button-secondary" data-action="chat-prompt" data-message="Summarize my deal pipeline">Deal pipeline</button><button class="button button-secondary" data-action="chat-prompt" data-message="How many active leads?">Active leads</button>' : ''}
+      </div>
+      <div class="chat-messages" aria-live="polite">${state.chatMessages.map((item) => `<div class="chat-message ${item.from === 'user' ? 'from-user' : 'from-assistant'}"><span>${item.from === 'user' ? 'You' : 'Nextpluse assistant'}</span><p>${esc(item.text)}</p></div>`).join('') || '<p class="chat-empty">Your conversation will appear here.</p>'}</div>
+      <form id="chat-form" class="chat-form"><input name="message" maxlength="500" required placeholder="Ask a question about your CRM…" aria-label="Message the CRM assistant">
+        <button class="button button-primary" type="submit" ${state.chatBusy ? 'disabled' : ''}>${state.chatBusy ? 'Thinking…' : 'Send'}</button></form>
+    </section>`
+}
+
+function renderImportResult(entityType) {
+  const result = state.importResult
+  if (!result || result.entityType !== entityType) return ''
+  return `<section class="panel import-result"><div><b>${result.created} ${entityType} imported</b><span>${result.errors.length} row${result.errors.length === 1 ? '' : 's'} skipped</span></div>
+    ${result.errors.length ? `<ul>${result.errors.slice(0, 5).map((error) => `<li>Row ${error.row}${error.email ? ` · ${esc(error.email)}` : ''}: ${esc(error.detail)}</li>`).join('')}</ul>` : '<p>All rows passed validation.</p>'}
+  </section>`
+}
+
+function renderAudit() {
+  if (state.user?.role !== 'admin') return emptyState('Administrator access required', 'Only workspace administrators can view audit history.')
+  const events = state.data.auditEvents
+  return `${pageHeader('Audit history', 'A workspace-scoped log of important record and team changes.')}
+    <section class="panel records-panel"><div class="panel-heading"><div><h2>Recent events</h2><p>Showing up to 100 newest events.</p></div></div>
+      ${events.length ? `<div class="table-wrap"><table><thead><tr><th>Event</th><th>Record</th><th>Actor</th><th>Details</th><th>Time</th></tr></thead><tbody>
+      ${events.map((event) => `<tr><td>${badge(event.action, 'blue')}</td><td>${esc(event.entityType)} <small class="cell-sub">${esc(event.entityId)}</small></td>
+        <td>${esc(event.actorName || 'System')}</td><td>${esc(Object.entries(event.details || {}).map(([key, value]) => `${key}: ${value}`).join(', ') || '—')}</td><td>${shortDate(event.createdAt)}</td></tr>`).join('')}
+      </tbody></table></div>` : emptyState('No audit events yet', 'Changes made in this workspace will be recorded here.')}
     </section>`
 }
 
@@ -423,15 +595,30 @@ function renderReports() {
 }
 
 function renderSettings() {
-  return `${pageHeader('Settings', 'Manage your personal preferences and workspace session.')}
-    <section class="settings-grid"><article class="panel settings-card"><div class="panel-heading"><div><h2>Your profile</h2><p>Profile details for the signed-in account.</p></div></div>
+  const role = state.user?.role || 'support'
+  const isAdmin = role === 'admin'
+  return `${pageHeader('Settings', 'Your profile, workspace, appearance, and access in one place.')}
+    <section class="settings-hero">
+      <div class="settings-brand"><span class="brand-mark" aria-hidden="true">N</span><div><span class="eyebrow">WORKSPACE SETTINGS</span><h2>Nextpluse CRM</h2><p>Everything your team needs to keep customer relationships moving.</p></div></div>
+      <div class="settings-workspace"><span class="settings-status-dot"></span><span><small>Active workspace</small><strong>${esc(state.user?.organizationName || 'Workspace')}</strong></span></div>
+    </section>
+    <section class="settings-layout"><article class="panel settings-card"><div class="panel-heading"><div><h2>Your profile</h2><p>Account details for the signed-in member.</p></div></div>
       <div class="profile-block"><span class="profile-avatar">${esc(initials(state.user?.name))}</span><div><h3>${esc(state.user?.name)}</h3><p>${esc(state.user?.email)}</p></div></div>
-      <dl class="profile-details"><div><dt>Role</dt><dd>${badge(state.user?.role || '', 'blue')}</dd></div><div><dt>Organization</dt><dd>${esc(state.user?.organizationName || '')}</dd></div><div><dt>Member since</dt><dd>${shortDate(state.user?.joinedAt)}</dd></div></dl>
-    </article><article class="panel settings-card"><div class="panel-heading"><div><h2>Appearance</h2><p>Choose the display that works best for you.</p></div></div>
-      <button class="preference-row" data-action="theme"><span><b>${state.theme === 'dark' ? 'Dark theme' : 'Light theme'}</b><small>Saved in this browser.</small></span><span class="theme-switch ${state.theme === 'dark' ? 'on' : ''}" aria-hidden="true"><i></i></span></button>
-      <div class="preference-row static"><span><b>Workspace</b><small>${esc(state.user?.organizationName || '')}</small></span><span class="preference-value">Connected</span></div>
-      <button class="button button-secondary signout-button" data-action="logout">Sign out</button>
-    </article></section>`
+      <dl class="profile-details"><div><dt>Workspace role</dt><dd>${badge(role[0].toUpperCase() + role.slice(1), 'blue')}</dd></div><div><dt>Organization</dt><dd>${esc(state.user?.organizationName || '')}</dd></div><div><dt>Member since</dt><dd>${shortDate(state.user?.joinedAt)}</dd></div></dl>
+    </article><article class="panel settings-card"><div class="panel-heading"><div><h2>Appearance & session</h2><p>Personal settings for this browser.</p></div></div>
+      <button class="preference-row" data-action="theme"><span><b>${state.theme === 'dark' ? 'Dark theme' : 'Light theme'}</b><small>Choose the display that works best for you.</small></span><span class="theme-switch ${state.theme === 'dark' ? 'on' : ''}" aria-hidden="true"><i></i></span></button>
+      <div class="preference-row static"><span><b>Workspace connection</b><small>Your CRM records sync with this workspace.</small></span><span class="preference-value"><i class="settings-status-dot"></i> Connected</span></div>
+      <div class="settings-signout"><div><b>End this session</b><small>Sign out of your Nextpluse account on this browser.</small></div><button class="button button-secondary" data-action="logout">Sign out</button></div>
+    </article></section>
+    <section class="panel settings-access"><div class="panel-heading"><div><h2>Roles & permissions</h2><p>Your role determines which workspace tools and records you can access.</p></div>
+      ${isAdmin ? '<button class="button button-secondary" data-action="navigate" data-view="users">Manage team <span aria-hidden="true">→</span></button>' : ''}</div>
+      <div class="role-grid">${roles.map((item) => `<article class="role-card ${role === item ? 'current' : ''}">
+        <div class="role-card-top"><span class="role-symbol" aria-hidden="true">${item === 'admin' ? '♛' : item === 'manager' ? '◈' : item === 'sales' ? '↗' : '◎'}</span>
+          ${role === item ? '<span class="role-current">Your role</span>' : ''}</div>
+        <h3>${esc(item[0].toUpperCase() + item.slice(1))}</h3><p>${esc(roleDescriptions[item])}</p>
+      </article>`).join('')}</div>
+      ${isAdmin ? '<p class="settings-access-note">Only administrators can add members, change roles, or deactivate team accounts.</p>' : ''}
+    </section>`
 }
 
 function renderPage() {
@@ -442,6 +629,10 @@ function renderPage() {
     case 'deals': return renderDeals()
     case 'users': return renderUsers()
     case 'reports': return renderReports()
+    case 'activities': return renderActivities()
+    case 'insights': return renderInsights()
+    case 'assistant': return renderAssistant()
+    case 'audit': return renderAudit()
     case 'settings': return renderSettings()
     default: return renderDashboard()
   }
@@ -457,9 +648,17 @@ function renderModal() {
   const { type, id } = state.modal
   const record = id ? findRecord(type, id) : {}
   const isEdit = Boolean(id)
-  const title = `${isEdit ? 'Edit' : 'Add'} ${type === 'customer' ? 'customer' : type}`
+  const itemName = type === 'customer' ? 'customer' : type === 'user' ? 'team member' : type
+  const title = `${isEdit ? 'Edit' : 'Add'} ${itemName}`
   let fields = ''
-  if (type === 'lead') {
+  if (type === 'user') {
+    fields = [
+      field('Full name', 'name', '', { required: true, minlength: 2, maxlength: 120, autocomplete: 'name' }),
+      field('Work email', 'email', '', { type: 'email', required: true, maxlength: 254, autocomplete: 'email' }),
+      `<p class="field-hint field-wide">We will email a one-time invitation link. SMTP must be configured on the backend to send invitations.</p>`,
+      field('Workspace role', 'role', 'sales', { select: roles.map((role) => ({ value: role, label: role[0].toUpperCase() + role.slice(1) })), required: true }),
+    ].join('')
+  } else if (type === 'lead') {
     fields = [
       field('Name', 'name', record.name, { required: true, maxlength: 120 }),
       field('Email', 'email', record.email, { type: 'email', required: true, maxlength: 254 }),
@@ -469,7 +668,7 @@ function renderModal() {
       field('Lead source', 'source', record.source || 'Website', { maxlength: 80 }),
       field('Score (0–100)', 'score', record.score ?? 50, { type: 'number', min: 0, max: 100, required: true }),
       field('Expected revenue', 'expectedRevenue', record.expectedRevenue ?? 0, { type: 'number', min: 0 }),
-      field('Owner', 'assignedTo', record.assignedTo, { maxlength: 120 }),
+      field('Owner', 'ownerId', record.ownerId || (!record.ownerId && record.assignedTo ? 'keep' : ''), { select: ownerOptions(record) }),
       field('Location', 'location', record.location, { maxlength: 120 }),
       field('Industry', 'industry', record.industry, { maxlength: 100 }),
       field('Last contacted', 'lastContactedAt', record.lastContactedAt, { type: 'date' }),
@@ -489,27 +688,26 @@ function renderModal() {
       field('Churn risk', 'churnRisk', record.churnRisk || 'Low', { select: ['Low', 'Medium', 'High'] }),
       field('Churn probability', 'churnProbability', record.churnProbability ?? 0, { type: 'number', min: 0, max: 100 }),
       field('Total revenue', 'totalRevenue', record.totalRevenue ?? 0, { type: 'number', min: 0 }),
-      field('Owner', 'assignedTo', record.assignedTo, { maxlength: 120 }),
+      field('Owner', 'ownerId', record.ownerId || (!record.ownerId && record.assignedTo ? 'keep' : ''), { select: ownerOptions(record) }),
       field('Next follow-up', 'nextFollowUpAt', record.nextFollowUpAt, { type: 'date' }),
     ].join('')
   } else {
     fields = [
       field('Deal name', 'name', record.name, { required: true, maxlength: 160 }),
-      field('Amount', 'amount', record.amount ?? 0, { type: 'number', min: 0, required: true }),
+      field('Amount', 'amount', record.amount ?? 0, { type: 'number', min: 0, step: 0.01, required: true }),
       field('Stage', 'stage', record.stage || 'Qualification', { select: stageNames }),
       field('Probability (%)', 'probability', record.probability ?? 10, { type: 'number', min: 0, max: 100 }),
       field('Expected close', 'closingDate', record.closingDate, { type: 'date' }),
-      field('Owner', 'owner', record.owner, { maxlength: 120 }),
-      field('Related customer', 'customerId', record.customerId || '', { select: ['', ...state.data.customers.map((customer) => customer.id)], wide: true }),
+      field('Owner', 'ownerId', record.ownerId || (!record.ownerId && record.owner ? 'keep' : ''), { select: ownerOptions(record) }),
+      field('Related customer', 'customerId', record.customerId || '', {
+        select: [
+          { value: '', label: '— No customer —' },
+          ...state.data.customers.map((customer) => ({ value: customer.id, label: customer.name })),
+        ],
+        wide: true,
+      }),
       field('Description', 'description', record.description, { textarea: true, wide: true }),
     ].join('')
-    fields = fields.replace(
-      /<option value="([^"]*)"[^>]*>[^<]*<\/option>/g,
-      (match, value) => {
-        const customer = state.data.customers.find((item) => item.id === value)
-        return value ? `<option value="${esc(value)}" ${record.customerId === value ? 'selected' : ''}>${esc(customer?.name || 'Unknown customer')}</option>` : '<option value="">— No customer —</option>'
-      },
-    )
   }
   return `<div class="modal-backdrop" data-action="modal-backdrop">
     <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -518,7 +716,7 @@ function renderModal() {
       <form data-form="${esc(type)}" data-id="${esc(id || '')}">
         <div class="modal-fields">${fields}</div>
         <div class="modal-footer"><span class="form-error" role="alert"></span><button class="button button-secondary" type="button" data-action="modal-close">Cancel</button>
-          <button class="button button-primary" type="submit"><span data-submit-label>${isEdit ? 'Save changes' : `Create ${type === 'customer' ? 'customer' : type}`}</span></button></div>
+          <button class="button button-primary" type="submit"><span data-submit-label>${isEdit ? 'Save changes' : type === 'user' ? 'Send invitation' : `Create ${itemName}`}</span></button></div>
       </form>
     </section>
   </div>`
@@ -535,7 +733,9 @@ async function loadView(view = state.view) {
   state.loading = true
   renderShell()
   try {
-    if (view === 'dashboard' || view === 'reports') {
+    if (view === 'dashboard' && !hasSalesAccess()) {
+      state.data = { ...state.data, customers: await api.listCustomers(), leads: [], deals: [] }
+    } else if (view === 'dashboard' || view === 'reports') {
       const [customers, leads, deals] = await Promise.all([
         api.listCustomers(),
         api.listLeads(),
@@ -543,15 +743,42 @@ async function loadView(view = state.view) {
       ])
       state.data = { ...state.data, customers, leads, deals: deals.items }
     } else if (view === 'customers') {
-      state.data.customers = await api.listCustomers()
+      const [customers, assignees] = await Promise.all([api.listCustomers(), api.listAssignees()])
+      state.data.customers = customers
+      state.data.assignees = assignees
     } else if (view === 'leads') {
-      state.data.leads = await api.listLeads()
+      const [leads, assignees] = await Promise.all([api.listLeads(), api.listAssignees()])
+      state.data.leads = leads
+      state.data.assignees = assignees
     } else if (view === 'deals') {
-      const deals = await api.listDeals()
+      const [deals, assignees] = await Promise.all([api.listDeals(), api.listAssignees()])
       state.data.deals = deals.items
+      state.data.assignees = assignees
       if (!state.data.customers.length) state.data.customers = await api.listCustomers()
     } else if (view === 'users') {
       state.data.users = await api.listUsers()
+    } else if (view === 'activities') {
+      const tasks = [
+        api.listCustomers(),
+        api.listAssignees(),
+        api.listActivities(),
+      ]
+      if (hasSalesAccess()) tasks.push(api.listLeads(), api.listDeals())
+      const results = await Promise.all(tasks)
+      state.data.customers = results[0]
+      state.data.assignees = results[1]
+      state.data.activities = results[2]
+      if (hasSalesAccess()) {
+        state.data.leads = results[3]
+        state.data.deals = results[4].items
+      } else {
+        state.data.leads = []
+        state.data.deals = []
+      }
+    } else if (view === 'insights') {
+      state.data.nextBestActions = await api.nextBestActions()
+    } else if (view === 'audit') {
+      state.data.auditEvents = await api.listAuditEvents()
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : 'Unable to load this page.'
@@ -578,7 +805,9 @@ function openRecord(type, id) {
 }
 
 async function changeView(view) {
-  if (view === 'users' && state.user?.role !== 'admin') return
+  if ((view === 'users' && state.user?.role !== 'admin') ||
+      (view === 'audit' && state.user?.role !== 'admin') ||
+      (['leads', 'deals', 'reports'].includes(view) && !hasSalesAccess())) return
   state.mobileNav = false
   state.search = ''
   state.tablePage = 1
@@ -592,9 +821,11 @@ function buildPayload(form) {
     if (key in values) values[key] = Number(values[key] || 0)
   }
   if ('amount' in values) values.amount = Number(values.amount || 0)
-  for (const key of ['customerId', 'closingDate']) {
+  for (const key of ['customerId', 'closingDate', 'ownerId', 'dueAt']) {
     if (key in values && !values[key]) values[key] = null
   }
+  if (values.dueAt) values.dueAt = new Date(values.dueAt).toISOString()
+  if (values.ownerId === 'keep') delete values.ownerId
   return values
 }
 
@@ -604,20 +835,30 @@ async function saveRecord(form) {
   const submitButton = form.querySelector('[type="submit"]')
   const errorHost = form.querySelector('.form-error')
   submitButton.disabled = true
-  submitButton.querySelector('[data-submit-label]').textContent = 'Saving…'
+  const submitLabel = submitButton.querySelector('[data-submit-label]')
+  if (submitLabel) submitLabel.textContent = 'Saving…'
   errorHost.textContent = ''
   try {
     const payload = buildPayload(form)
+    if (type === 'activity') {
+      const [entityType, entityId] = payload.entity.split(':')
+      delete payload.entity
+      payload.entityType = entityType
+      payload.entityId = entityId
+      await api.createActivity(payload)
+    }
     if (type === 'lead') id ? await api.updateLead(id, payload) : await api.createLead(payload)
     if (type === 'customer') id ? await api.updateCustomer(id, payload) : await api.createCustomer(payload)
     if (type === 'deal') id ? await api.updateDeal(id, payload) : await api.createDeal(payload)
+    if (type === 'user') await api.createInvitation(payload)
     state.modal = null
-    showToast(`${type === 'customer' ? 'Customer' : type[0].toUpperCase() + type.slice(1)} ${id ? 'updated' : 'created'}.`)
+    const label = type === 'user' ? 'Invitation' : type === 'customer' ? 'Customer' : type === 'activity' ? 'Activity' : type[0].toUpperCase() + type.slice(1)
+    showToast(type === 'user' ? 'Invitation email sent.' : `${label} ${id ? 'updated' : 'created'}.`)
     await loadView(state.view)
   } catch (error) {
     errorHost.textContent = error instanceof Error ? error.message : 'Unable to save this record.'
     submitButton.disabled = false
-    submitButton.querySelector('[data-submit-label]').textContent = id ? 'Save changes' : `Create ${type}`
+    if (submitLabel) submitLabel.textContent = id ? 'Save changes' : type === 'user' ? 'Send invitation' : `Create ${type}`
   }
 }
 
@@ -662,7 +903,7 @@ function exportCsv(type) {
     const url = URL.createObjectURL(new Blob([`\uFEFF${content}`], { type: 'text/csv;charset=utf-8' }))
     const anchor = document.createElement('a')
     anchor.href = url
-    anchor.download = `northstar-${name}-${new Date().toISOString().slice(0, 10)}.csv`
+    anchor.download = `nextpluse-${name}-${new Date().toISOString().slice(0, 10)}.csv`
     document.body.append(anchor)
     anchor.click()
     anchor.remove()
@@ -748,14 +989,33 @@ async function signOut() {
   state.modal = null
   state.view = 'dashboard'
   state.error = ''
+  resetWorkspaceData()
+  state.search = ''
+  state.filters = { tableSearch: '', status: '', risk: '' }
   renderAuth()
+}
+
+function resetWorkspaceData() {
+  state.data = {
+    customers: [],
+    leads: [],
+    deals: [],
+    users: [],
+    activities: [],
+    assignees: [],
+    nextBestActions: [],
+    auditEvents: [],
+  }
+  state.importResult = null
+  state.chatMessages = []
+  state.chatBusy = false
 }
 
 root.addEventListener('click', async (event) => {
   const button = event.target.closest('[data-action]')
   if (!button) return
   if (button.tagName === 'A') event.preventDefault()
-  const { action, view, type, id } = button.dataset
+  const { action, view, type, id, message } = button.dataset
   if (action === 'auth-switch') {
     state.authMode = state.authMode === 'login' ? 'register' : 'login'
     state.error = ''
@@ -764,6 +1024,17 @@ root.addEventListener('click', async (event) => {
     await changeView(view)
   } else if (action === 'create') {
     openModal(type)
+  } else if (action === 'convert-lead') {
+    await convertLead(id)
+  } else if (action === 'complete-activity') {
+    await updateActivityStatus(id, true)
+  } else if (action === 'delete-activity') {
+    await removeActivity(id)
+  } else if (action === 'chat-prompt') {
+    await sendChatMessage(message || '')
+  } else if (action === 'open-suggestion') {
+    await changeView(type === 'customer' ? 'customers' : `${type}s`)
+    openModal(type, id)
   } else if (action === 'edit') {
     openRecord(type, id)
   } else if (action === 'delete') {
@@ -806,7 +1077,27 @@ root.addEventListener('click', async (event) => {
 })
 
 root.addEventListener('submit', async (event) => {
-  if (event.target.id === 'auth-form') {
+  if (event.target.id === 'invite-form') {
+    event.preventDefault()
+    const form = event.target
+    const button = form.querySelector('[type="submit"]')
+    const errorHost = document.querySelector('#invite-error')
+    errorHost.hidden = true
+    button.disabled = true
+    try {
+      const { password } = Object.fromEntries(new FormData(form).entries())
+      const result = await api.acceptInvitation(state.inviteToken, password)
+      saveToken(result.accessToken)
+      state.user = result.user
+      state.inviteToken = ''
+      window.history.replaceState({}, '', window.location.pathname)
+      await changeView('dashboard')
+    } catch (error) {
+      errorHost.textContent = error instanceof Error ? error.message : 'Unable to accept this invitation.'
+      errorHost.hidden = false
+      button.disabled = false
+    }
+  } else if (event.target.id === 'auth-form') {
     event.preventDefault()
     state.error = ''
     const values = Object.fromEntries(new FormData(event.target).entries())
@@ -826,6 +1117,12 @@ root.addEventListener('submit', async (event) => {
       state.error = error instanceof Error ? error.message : 'Unable to authenticate.'
       renderAuth()
     }
+  } else if (event.target.id === 'chat-form') {
+    event.preventDefault()
+    const form = event.target
+    const message = new FormData(form).get('message')
+    form.reset()
+    await sendChatMessage(String(message || ''))
   } else if (event.target.matches('[data-form]')) {
     event.preventDefault()
     await saveRecord(event.target)
@@ -845,7 +1142,9 @@ root.addEventListener('input', (event) => {
 })
 
 root.addEventListener('change', async (event) => {
-  if (event.target.matches('[data-status-filter], [data-risk-filter]')) {
+  if (event.target.matches('[data-import-csv]')) {
+    await importCsvFile(event.target)
+  } else if (event.target.matches('[data-status-filter], [data-risk-filter]')) {
     if (event.target.matches('[data-status-filter]')) state.filters.status = event.target.value
     if (event.target.matches('[data-risk-filter]')) state.filters.risk = event.target.value
     state.tablePage = 1
@@ -867,6 +1166,78 @@ async function updateMembership(id, changes) {
   } catch (error) {
     showToast(error instanceof Error ? error.message : 'Unable to update this team member.', 'error')
     await loadView('users')
+  }
+}
+
+async function convertLead(id) {
+  const lead = state.data.leads.find((item) => item.id === id)
+  if (!lead || !window.confirm(`Convert ${lead.name} into a customer?`)) return
+  try {
+    await api.convertLead(id)
+    showToast('Lead converted to a customer.')
+    await loadView('leads')
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : 'Unable to convert this lead.', 'error')
+  }
+}
+
+async function updateActivityStatus(id, completed) {
+  try {
+    await api.updateActivity(id, { completed })
+    showToast(completed ? 'Task marked complete.' : 'Task reopened.')
+    await loadView('activities')
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : 'Unable to update this task.', 'error')
+  }
+}
+
+async function removeActivity(id) {
+  if (!window.confirm('Delete this activity? This cannot be undone.')) return
+  try {
+    await api.deleteActivity(id)
+    showToast('Activity deleted.')
+    await loadView('activities')
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : 'Unable to delete this activity.', 'error')
+  }
+}
+
+async function importCsvFile(input) {
+  const file = input.files?.[0]
+  if (!file) return
+  const entityType = input.dataset.type
+  input.disabled = true
+  try {
+    const result = await api.importCsv(entityType, file)
+    state.importResult = { ...result, entityType }
+    showToast(`${result.created} ${entityType} imported; ${result.errors.length} rows skipped.`)
+    await loadView(entityType)
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : 'Unable to import this CSV.', 'error')
+  } finally {
+    input.disabled = false
+    input.value = ''
+  }
+}
+
+async function sendChatMessage(message) {
+  const text = message.trim()
+  if (!text || state.chatBusy) return
+  state.chatMessages.push({ from: 'user', text })
+  state.chatBusy = true
+  renderShell()
+  try {
+    const response = await api.chat(text)
+    state.chatMessages.push({ from: 'assistant', text: response.reply })
+  } catch (error) {
+    state.chatMessages.push({
+      from: 'assistant',
+      text: error instanceof Error ? error.message : 'Unable to answer that question.',
+    })
+  } finally {
+    state.chatBusy = false
+    renderShell()
+    document.querySelector('#chat-form input')?.focus()
   }
 }
 
@@ -904,6 +1275,7 @@ document.addEventListener('click', (event) => {
 })
 window.addEventListener('session-expired', () => {
   state.user = null
+  resetWorkspaceData()
   state.error = 'Your session expired. Sign in again to continue.'
   renderAuth()
 })
@@ -912,6 +1284,10 @@ async function boot() {
   setTheme(state.theme)
   if (!apiEnabled) {
     state.error = 'Open the CRM from the backend server at http://127.0.0.1:8000.'
+    renderAuth()
+    return
+  }
+  if (state.inviteToken) {
     renderAuth()
     return
   }

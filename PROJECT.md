@@ -1,4 +1,4 @@
-# Pulse CRM — Setup and Development Guide
+# Nextpluse CRM — Setup and Development Guide
 
 This guide explains how to run the project from a fresh clone on Windows using PowerShell. The repository has two cooperating components:
 
@@ -86,7 +86,7 @@ The application runs at `http://127.0.0.1:8000`. Interactive API documentation i
 
 Open `http://127.0.0.1:8000` to use the frontend. No separate frontend server, Node.js, or build step is required.
 
-Register a new workspace and administrator through the app, or sign in with an existing API account. Authentication, customers, leads, and deals use tenant-scoped API records; dashboard summaries are calculated from those records.
+Register a new workspace and administrator through the app, or sign in with an existing API account. Customer, lead, deal, and activity records are tenant-scoped. Admins can invite team members through SMTP; invitees set their password through a one-time link. CSV import, audit history, explainable Next Best Action recommendations, and a deterministic role-aware CRM assistant are available.
 
 ## Backend API
 
@@ -105,10 +105,21 @@ All endpoints are prefixed with `/api/v1`. Authenticated endpoints require `Auth
 | `GET`, `POST` | `/deals` | Paginated, searchable, stage-filtered deal list or create a deal (admin, manager, or sales role) |
 | `GET`, `PATCH`, `DELETE` | `/deals/{id}` | Read, update, or delete a workspace deal (admin, manager, or sales role) |
 | `GET` | `/users` | List workspace users (admin only) |
+| `POST` | `/users` | Create a workspace user with an initial password and role (admin only) |
 | `GET` | `/users/{id}` | Read a workspace user (admin only) |
 | `PATCH` | `/users/{id}` | Update a workspace user's role or active membership (admin only) |
+| `GET` | `/users/directory` | List active members for record assignment |
+| `POST` | `/users/invitations` | Send a role-based email invitation (admin only) |
+| `POST` | `/users/invitations/accept` | Accept an expiring one-time invitation |
+| `POST` | `/leads/{id}/convert` | Convert a lead to a customer and optionally create a deal |
+| `GET`, `POST` | `/activities` | List or create record-linked tasks and interactions |
+| `PATCH`, `DELETE` | `/activities/{id}` | Update or remove an activity |
+| `POST` | `/imports/customers`, `/imports/leads` | Validate and import CSV rows |
+| `GET` | `/insights/next-best-actions` | Return explainable role-filtered recommendations |
+| `POST` | `/assistant/chat` | Answer deterministic, role-aware CRM questions |
+| `GET` | `/audit-events` | Read workspace audit history (admin only) |
 
-Customer, lead, and deal access is scoped to the authenticated user's workspace. Lead and deal access is additionally restricted by role. A deal can optionally reference a customer in the same workspace; cross-workspace customer associations are rejected.
+Customer, lead, deal, activity, and audit access is scoped to the authenticated user's workspace. Customer endpoints are available to active workspace roles; lead and deal access is additionally restricted to admin, manager, and sales roles. Only admins can manage users and view audit history. Configure SMTP in `backend/.env` to send invitations. CSV imports allow up to 1,000 rows and return row-level validation errors. The assistant uses deterministic rules and does not send CRM data to an external AI service.
 
 ## Run checks
 
@@ -134,4 +145,4 @@ The test configuration uses an in-memory SQLite database, so these tests do not 
 
 ## Current scope
 
-This is an MVP, not a production-ready hosted SaaS. The current frontend covers dashboard, customers, leads, deals, reports, team management, auth, and settings. Separate accounts and contacts, activities, products, campaigns, notifications, and PDF reporting still need backend APIs and frontend workflows. Invitations, billing, password reset and email verification, refresh-token rotation, rate limiting, audit logging, production deployment, and operational monitoring are also not implemented.
+This is an MVP, not a production-ready hosted SaaS. The frontend covers dashboard, customers, leads, deals, reports, activities, team management, Next Best Action, the CRM assistant, audit history, auth, and settings. Separate accounts and contacts, products, campaigns, notifications, and PDF reporting are not included. Billing, password reset and email verification, refresh-token rotation, rate limiting, production deployment, and operational monitoring are also not implemented.

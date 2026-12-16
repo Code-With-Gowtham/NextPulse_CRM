@@ -18,7 +18,9 @@ async function request(path, options = {}) {
   }
 
   const headers = new Headers(options.headers)
-  if (options.body !== undefined) headers.set('Content-Type', 'application/json')
+  if (options.body !== undefined && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json')
+  }
   const token = sessionStorage.getItem(tokenKey)
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
@@ -31,8 +33,17 @@ async function request(path, options = {}) {
 
   const data = response.status === 204 ? null : await response.json().catch(() => null)
   if (!response.ok) {
-    const message =
-      typeof data?.detail === 'string' ? data.detail : `Request failed (${response.status}).`
+    const message = typeof data?.detail === 'string'
+      ? data.detail
+      : Array.isArray(data?.detail)
+        ? data.detail.map((issue) => {
+          const field = Array.isArray(issue?.loc)
+            ? issue.loc.filter((part) => part !== 'body').join('.')
+            : ''
+          const detail = typeof issue?.msg === 'string' ? issue.msg : 'Invalid input.'
+          return field ? `${field}: ${detail}` : detail
+        }).join(' ')
+        : `Request failed (${response.status}).`
     if (response.status === 401 && !path.startsWith('/auth/')) {
       sessionStorage.removeItem(tokenKey)
       window.dispatchEvent(new Event('session-expired'))
@@ -84,11 +95,47 @@ export const api = {
     }),
   deleteDeal: (id) => request(`/deals/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listUsers: () => request('/users'),
+  createUser: (payload) => request('/users', { method: 'POST', body: JSON.stringify(payload) }),
+  createInvitation: (payload) =>
+    request('/users/invitations', { method: 'POST', body: JSON.stringify(payload) }),
+  acceptInvitation: (token, password) =>
+    request('/users/invitations/accept', {
+      method: 'POST',
+      body: JSON.stringify({ token, password }),
+    }),
+  listAssignees: () => request('/users/directory'),
   updateUser: (id, payload) =>
     request(`/users/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  convertLead: (id, payload = {}) =>
+    request(`/leads/${encodeURIComponent(id)}/convert`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listActivities: (params = {}) => {
+    const query = new URLSearchParams(params)
+    const queryString = query.toString()
+    return request(`/activities${queryString ? `?${queryString}` : ''}`)
+  },
+  createActivity: (payload) =>
+    request('/activities', { method: 'POST', body: JSON.stringify(payload) }),
+  updateActivity: (id, payload) =>
+    request(`/activities/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteActivity: (id) => request(`/activities/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  nextBestActions: () => request('/insights/next-best-actions'),
+  chat: (message) =>
+    request('/assistant/chat', { method: 'POST', body: JSON.stringify({ message }) }),
+  listAuditEvents: () => request('/audit-events?limit=100'),
+  importCsv: (type, file) => {
+    const body = new FormData()
+    body.append('file', file)
+    return request(`/imports/${encodeURIComponent(type)}`, { method: 'POST', body })
+  },
 }
 
 export function saveToken(token) {

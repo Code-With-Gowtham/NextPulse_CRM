@@ -7,10 +7,10 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from app.api.deps import Database
-from app.api.routes import auth, customers, deals, leads, users
+from app.api.routes import activities, assistant, audit, auth, customers, deals, imports, leads, users
 from app.core.config import settings
 
-app = FastAPI(title="Pulse CRM API", version="0.1.0")
+app = FastAPI(title="Nextpluse CRM API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
@@ -23,6 +23,10 @@ app.include_router(customers.router, prefix="/api/v1")
 app.include_router(deals.router, prefix="/api/v1")
 app.include_router(leads.router, prefix="/api/v1")
 app.include_router(users.router, prefix="/api/v1")
+app.include_router(activities.router, prefix="/api/v1")
+app.include_router(audit.router, prefix="/api/v1")
+app.include_router(assistant.router, prefix="/api/v1")
+app.include_router(imports.router, prefix="/api/v1")
 
 
 @app.get("/api/v1/health", tags=["health"])
