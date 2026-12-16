@@ -20,14 +20,31 @@ def test_frontend_origin_can_call_api(client):
     response = client.options(
         "/api/v1/health",
         headers={
-            "Origin": "http://localhost:5173",
+            "Origin": "http://localhost:8000",
             "Access-Control-Request-Method": "GET",
             "Access-Control-Request-Headers": "authorization,content-type",
         },
     )
     assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert response.headers["access-control-allow-origin"] == "http://localhost:8000"
     assert "GET" in response.headers["access-control-allow-methods"]
+
+
+def test_backend_serves_frontend_assets(client):
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "Northstar CRM" in page.text
+    assert 'src="/src/main.js"' in page.text
+    assert 'href="/src/style.css"' in page.text
+
+    script = client.get("/src/main.js")
+    stylesheet = client.get("/src/style.css")
+    assert script.status_code == 200
+    assert "api.js" in script.text
+    assert "import.meta.env" not in script.text
+    assert stylesheet.status_code == 200
+    assert ".auth-shell" in stylesheet.text
+    assert client.get("/package.json").status_code == 404
 
 
 def test_registration_login_and_tenant_isolation(client):
@@ -200,3 +217,83 @@ def test_admin_can_list_and_update_members(client, db_session):
     payload = updated.json()
     assert payload["role"] == "manager"
     assert payload["status"] == "inactive"
+
+
+def test_deal_crud_pagination_and_workspace_isolation(client):
+    first = register(client, "deal-owner@example.com", "Deal Workspace")
+    second = register(client, "other-owner@example.com", "Other Workspace")
+    first_headers = auth_header(first["accessToken"])
+    second_headers = auth_header(second["accessToken"])
+    customer = client.post(
+        "/api/v1/customers",
+        headers=first_headers,
+        json={"name": "Ari Customer", "email": "ari@customer.example", "company": "Ari Co"},
+    ).json()
+
+    created = client.post(
+        "/api/v1/deals",
+        headers=first_headers,
+        json={
+            "name": "Annual renewal",
+            "amount": "12500.50",
+            "stage": "Proposal",
+            "probability": 65,
+            "closingDate": "2027-03-31",
+            "customerId": customer["id"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    deal = created.json()
+    assert deal["amount"] == "12500.50"
+    assert deal["customerId"] == customer["id"]
+
+    second_created = client.post(
+        "/api/v1/deals",
+        headers=first_headers,
+        json={"name": "A new opportunity", "stage": "Qualification"},
+    )
+    assert second_created.status_code == 201, second_created.text
+
+    listed = client.get(
+        "/api/v1/deals?search=renewal&stage=Proposal&limit=1&offset=0",
+        headers=first_headers,
+    )
+    assert listed.status_code == 200
+    assert listed.json()["total"] == 1
+    assert [item["id"] for item in listed.json()["items"]] == [deal["id"]]
+    second_page = client.get(
+        "/api/v1/deals?sortBy=name&sortOrder=asc&limit=1&offset=1",
+        headers=first_headers,
+    )
+    assert second_page.json()["total"] == 2
+    assert [item["id"] for item in second_page.json()["items"]] == [deal["id"]]
+    assert client.get("/api/v1/deals", headers=second_headers).json()["items"] == []
+    assert client.get(f"/api/v1/deals/{deal['id']}", headers=second_headers).status_code == 404
+
+    updated = client.patch(
+        f"/api/v1/deals/{deal['id']}",
+        headers=first_headers,
+        json={"stage": "Negotiation", "probability": 80},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["stage"] == "Negotiation"
+    assert client.delete(f"/api/v1/deals/{deal['id']}", headers=first_headers).status_code == 204
+    assert client.get(f"/api/v1/deals/{deal['id']}", headers=first_headers).status_code == 404
+
+
+def test_deal_rejects_customer_from_another_workspace(client):
+    first = register(client, "first-deal@example.com", "First Deal Workspace")
+    second = register(client, "second-deal@example.com", "Second Deal Workspace")
+    second_headers = auth_header(second["accessToken"])
+    foreign_customer = client.post(
+        "/api/v1/customers",
+        headers=auth_header(first["accessToken"]),
+        json={"name": "Foreign Customer", "email": "foreign@customer.example", "company": "Foreign Co"},
+    ).json()
+
+    response = client.post(
+        "/api/v1/deals",
+        headers=second_headers,
+        json={"name": "Cross-tenant association", "customerId": foreign_customer["id"]},
+    )
+    assert response.status_code == 404

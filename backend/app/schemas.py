@@ -1,3 +1,5 @@
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
@@ -6,6 +8,15 @@ from app.models import utc_now
 
 Role = Literal["admin", "manager", "sales", "support"]
 LeadStatus = Literal["New", "Contacted", "Qualified", "Proposal", "Negotiation", "Converted", "Lost"]
+DealStage = Literal[
+    "Qualification",
+    "Needs Analysis",
+    "Value Proposition",
+    "Proposal",
+    "Negotiation",
+    "Closed Won",
+    "Closed Lost",
+]
 
 
 def to_camel(value: str) -> str:
@@ -162,4 +173,43 @@ class LeadUpdate(APIModel):
 
 class LeadRead(LeadFields):
     id: str
+
+
+class DealFields(APIModel):
+    name: str = Field(min_length=1, max_length=160)
+    amount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=14, decimal_places=2)
+    stage: DealStage = "Qualification"
+    probability: int = Field(default=10, ge=0, le=100)
+    closing_date: date | None = None
+    owner: str = Field(default="", max_length=120)
+    customer_id: str | None = None
+    description: str = Field(default="", max_length=5000)
+
+
+class DealCreate(DealFields):
+    pass
+
+
+class DealUpdate(APIModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    amount: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    stage: DealStage | None = None
+    probability: int | None = Field(default=None, ge=0, le=100)
+    closing_date: date | None = None
+    owner: str | None = Field(default=None, max_length=120)
+    customer_id: str | None = None
+    description: str | None = Field(default=None, max_length=5000)
+
+
+class DealRead(DealFields):
+    id: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class DealPage(APIModel):
+    items: list[DealRead]
+    total: int
+    limit: int
+    offset: int
 

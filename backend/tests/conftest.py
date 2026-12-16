@@ -2,7 +2,7 @@ import os
 
 os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
 os.environ["JWT_SECRET"] = "test-only-signing-secret-with-more-than-32-bytes"
-os.environ["CORS_ORIGINS"] = "http://localhost:5173,http://127.0.0.1:5173"
+os.environ["CORS_ORIGINS"] = "http://localhost:8000,http://127.0.0.1:8000"
 
 import pytest
 from fastapi.testclient import TestClient

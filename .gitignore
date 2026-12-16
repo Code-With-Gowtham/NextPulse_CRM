@@ -6,9 +6,6 @@ __pycache__/
 .pytest_cache/
 .coverage
 
-# TypeScript build info
-*.tsbuildinfo
-
 # Local environment files
 .env
 .env.*
